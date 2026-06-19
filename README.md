@@ -1,56 +1,99 @@
-# Welcome to your Expo app 👋
+# expo-router — white flash behind screens on iOS interactive swipe-back (New Architecture)
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Minimal reproduction for a white background that flashes **behind** the screens during the iOS
+interactive back-swipe gesture, on the New Architecture.
 
-## Get started
+The thing that makes this easy to misdiagnose: the flash is white in **both light and dark mode**.
+If it were the usual `systemBackground`/appearance issue it would be black in dark mode, not white.
+So it isn't the screen content and it isn't theme-related — it's the container *behind* the screens.
 
-1. Install dependencies
+## Environment
 
-   ```bash
-   npm install
-   ```
+- `expo`: 56.0.12
+- `expo-router`: 56.2.11
+- `react-native`: 0.85.3
+- `react`: 19.2.3
+- `react-native-screens`: 4.25.2
+- New Architecture (Fabric): enabled
+- Platform: iOS
 
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+## Steps to reproduce
 
 ```bash
-npm run reset-project
+npm install
+npx expo run:ios   # dev build, New Architecture on
 ```
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+1. The app opens on **Home** (dark `#101028` background).
+2. Tap **Go to detail →** to push the Detail screen.
+3. Swipe back **slowly** from the left edge and watch the area behind the sliding screen.
 
-### Other setup steps
+This repro forces `DarkTheme` and gives every screen a solid dark background, so the white is
+unmistakable — it cannot be coming from the app's own views.
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+### Expected
 
-## Learn more
+The background behind the screens stays the app/theme background (dark) throughout the transition.
 
-To learn more about developing your project with Expo, look at the following resources:
+### Actual
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+A **white** rectangle flashes behind the screens during the interactive pop — in both light and
+dark mode.
 
-## Join the community
+## Root cause
 
-Join our community of developers creating universal apps.
+The white surface is the native `UINavigationController`'s `view`. `react-native-screens` never
+sets its `backgroundColor`, so iOS paints it with the system default during the interactive
+transition.
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+`react-native-screens` already exposes the fix — expo-router just isn't using it:
+
+- `ScreenStack` accepts a `nativeContainerStyle` prop and forwards
+  `nativeContainerStyle.backgroundColor` down to `_controller.view.backgroundColor` natively
+  (`RNSScreenStack.mm`).
+- But expo-router's `NativeStackView` renders it as plain `<ScreenStack style={styles.container}>`
+  and never passes `nativeContainerStyle`, even though it already has the theme available via
+  `useTheme()`. So the container background stays unset.
+
+### How to confirm it's the container, not the screen
+
+Add `contentStyle: { backgroundColor: 'red' }` to the Stack's `screenOptions`. The screens turn
+red as expected, but the white **still** flashes behind the red cards during the swipe — proving
+the leaking surface is the container behind the screens, not the screen content.
+
+## The fix
+
+One line in expo-router's `NativeStackView` — forward the theme background to the native
+container. No native rebuild needed, since the native side already supports the prop:
+
+```diff
+- <ScreenStack style={styles.container}>
++ <ScreenStack
++   style={styles.container}
++   nativeContainerStyle={{ backgroundColor: colors.background }}
++ >
+```
+
+with `const { colors } = useTheme();` (already used in that file).
+
+### Workaround until it's fixed upstream
+
+`patch-package` / `bun patch` on `expo-router`, against the built file
+`build/react-navigation/native-stack/views/NativeStackView.native.js`:
+
+```diff
+ function NativeStackView({ state, navigation, descriptors, describe }) {
++    const { colors } = (0, native_1.useTheme)();
+     const { setNextDismissedKey } = (0, useDismissedRouteError_1.useDismissedRouteError)(state);
+@@
+-    ...(0, jsx_runtime_1.jsx)(react_native_screens_1.ScreenStack, { style: styles.container, children: ...
++    ...(0, jsx_runtime_1.jsx)(react_native_screens_1.ScreenStack, { style: styles.container, nativeContainerStyle: { backgroundColor: colors.background }, children: ...
+```
+
+This removes the flash completely, in both themes. A PR with the proper fix is on the way.
+
+## Related
+
+- expo/expo#47081 — earlier report (auto-closed for lacking a standalone repro; this project is that repo)
+- expo/expo#42545 — same symptom reported on SDK 54
+- software-mansion/react-native-screens#3758 — the underlying `_controller.view.backgroundColor` default
